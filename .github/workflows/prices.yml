@@ -42,6 +42,7 @@ jobs:
           কোনো উৎস কাজ না করলে স্ক্রিপ্ট ব্যর্থ হয় (exit 1) এবং পুরনো prices.csv অক্ষত থাকে।
           """
           import csv
+          import json
           import re
           import sys
           import datetime as dt
@@ -53,8 +54,9 @@ jobs:
                 "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
           HEADERS = {"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
                      "Accept-Language": "en-US,en;q=0.9"}
-          DSE_URLS = ["https://www.dsebd.org/latest_share_price_scroll_l.php",
-                      "https://dsebd.org/latest_share_price_scroll_l.php"]
+          # DSE ২০২৬-০৯-২৪-এ নতুন সাইট চালু করেছে; পুরনো পাতাগুলো এখন old.dsebd.org-এ আছে
+          DSE_URLS = ["https://old.dsebd.org/latest_share_price_scroll_l.php",
+                      "https://www.dsebd.org/latest_share_price_scroll_l.php"]
           AMAR_URL = "https://www.amarstock.com/latest-share-price"
 
 
@@ -135,7 +137,14 @@ jobs:
               errors = []
               for url in urls:
                   try:
-                      r = requests.get(url, headers=HEADERS, timeout=30)
+                      try:
+                          r = requests.get(url, headers=HEADERS, timeout=30)
+                      except requests.exceptions.SSLError:
+                          # old.dsebd.org মাঝের সার্টিফিকেট পাঠায় না; শুধু প্রকাশ্য দামের পাতা বলে যাচাই ছাড়া আবার চেষ্টা
+                          import urllib3
+                          urllib3.disable_warnings()
+                          print(f"  (TLS যাচাই ব্যর্থ, যাচাই ছাড়া আবার চেষ্টা: {url})")
+                          r = requests.get(url, headers=HEADERS, timeout=30, verify=False)
                       if r.status_code != 200:
                           errors.append(f"{url}: HTTP {r.status_code}")
                           continue
@@ -148,32 +157,114 @@ jobs:
               raise RuntimeError(" | ".join(errors))
 
 
+          def _walk_lists(obj):
+              """JSON-এর ভেতরের সব তালিকা (list of dict) খুঁজে বের করে।"""
+              if isinstance(obj, list):
+                  if obj and all(isinstance(x, dict) for x in obj):
+                      yield obj
+                  for x in obj:
+                      yield from _walk_lists(x)
+              elif isinstance(obj, dict):
+                  for v in obj.values():
+                      yield from _walk_lists(v)
+
+
+          def prices_from_json(obj):
+              """JSON ডেটার তালিকা থেকে {কোড: (দাম, ধরন)} বের করার চেষ্টা (কী-র নাম আন্দাজ করে)।"""
+              best = {}
+              for lst in _walk_lists(obj):
+                  if len(lst) < MIN_ROWS:
+                      continue
+                  keys = {k.lower(): k for k in lst[0].keys()}
+                  code_k = next((keys[k] for k in keys if k in ("tradingcode", "trading_code", "symbol", "scrip", "ticker", "code", "instrument", "name")), None)
+                  if code_k is None:
+                      code_k = next((keys[k] for k in keys if "code" in k or "symbol" in k), None)
+                  price_k = None
+                  kind = "LTP"
+                  for pat, kd in (("ltp", "LTP"), ("lasttrade", "LTP"), ("lastprice", "LTP"), ("closep", "Close"), ("close", "Close"), ("price", "LTP"), ("ycp", "YCP")):
+                      hit = next((keys[k] for k in keys if pat in k.replace("_", "")), None)
+                      if hit:
+                          price_k, kind = hit, kd
+                          break
+                  if not code_k or not price_k:
+                      continue
+                  out = {}
+                  for row in lst:
+                      code = str(row.get(code_k, "")).strip().upper()
+                      price = to_num(row.get(price_k))
+                      if re.fullmatch(r"[A-Z0-9][A-Z0-9._&-]*", code) and price > 0:
+                          out[code] = (price, kind)
+                  if len(out) > len(best):
+                      best = out
+              return best
+
+
           def render_html(url):
-              """আসল ব্রাউজারে পাতা খুলে JavaScript চলার পর HTML ফেরত দেয়।"""
+              """আসল ব্রাউজারে পাতা খুলে JavaScript চলার পর HTML, এবং পাতাটি পর্দার পেছনে যে JSON ডেটা এনেছে তা ফেরত দেয়।"""
               from playwright.sync_api import sync_playwright
+              net = []
               with sync_playwright() as p:
                   browser = p.chromium.launch()
-                  ctx = browser.new_context(user_agent=UA, locale="en-US")
+                  ctx = browser.new_context(user_agent=UA, locale="en-US", ignore_https_errors=True)
                   page = ctx.new_page()
+
+                  def on_response(resp):
+                      try:
+                          ct = (resp.headers.get("content-type") or "").lower()
+                          if resp.request.resource_type in ("xhr", "fetch") or "json" in ct:
+                              body = None
+                              if "json" in ct or "text" in ct:
+                                  body = resp.text()
+                                  if body and len(body) > 8_000_000:
+                                      body = None
+                              net.append((resp.url, resp.status, ct, body))
+                      except Exception:  # noqa: BLE001
+                          pass
+
+                  page.on("response", on_response)
                   resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
                   status = resp.status if resp else None
                   try:
-                      page.wait_for_function(f"document.querySelectorAll('tr').length > {MIN_ROWS}", timeout=60000)
+                      page.wait_for_function(f"document.querySelectorAll('tr').length > {MIN_ROWS}", timeout=45000)
                   except Exception:  # noqa: BLE001  (টেবিল না এলেও যা আছে তা পড়ে দেখব)
-                      pass
+                      page.wait_for_timeout(5000)
                   html = page.content()
+                  info = {
+                      "title": page.title(),
+                      "tr": page.evaluate("document.querySelectorAll('tr').length"),
+                      "text": page.evaluate("(document.body ? document.body.innerText : '').slice(0, 300)"),
+                  }
                   browser.close()
-              return status, html
+              return status, html, net, info
 
 
           def fetch_browser(url):
-              status, html = render_html(url)
+              status, html, net, info = render_html(url)
               if status is not None and status != 200:
                   raise RuntimeError(f"{url}: HTTP {status}")
               prices = parse_prices(html)
-              if len(prices) < MIN_ROWS:
-                  raise RuntimeError(f"{url}: ব্রাউজারেও মাত্র {len(prices)}টি দাম পাওয়া গেছে")
-              return prices
+              if len(prices) >= MIN_ROWS:
+                  return prices
+              # টেবিল না পেলে: পাতা যে JSON ডেটা এনেছে তা থেকে চেষ্টা
+              for (u, st, ct, body) in net:
+                  if not body:
+                      continue
+                  try:
+                      data = json.loads(body)
+                      if isinstance(data, str):
+                          data = json.loads(data)
+                  except Exception:  # noqa: BLE001
+                      continue
+                  found = prices_from_json(data)
+                  if len(found) >= MIN_ROWS:
+                      print(f"  JSON ডেটা থেকে {len(found)}টি দাম পাওয়া গেছে: {u}")
+                      return found
+              # ব্যর্থ: কারণ বোঝার জন্য রোগনির্ণয় তথ্য লগে লিখি
+              print(f"  [রোগনির্ণয়] {url}: HTTP {status}, শিরোনাম={info['title']!r}, <tr> সংখ্যা={info['tr']}")
+              print(f"  [রোগনির্ণয়] পাতার শুরুর লেখা: {info['text']!r}")
+              for (u, st, ct, body) in net[:15]:
+                  print(f"  [রোগনির্ণয়] পর্দার পেছনের অনুরোধ: {st} {ct.split(';')[0]} {len(body) if body else 0} বাইট {u[:150]}")
+              raise RuntimeError(f"{url}: ব্রাউজারেও মাত্র {len(prices)}টি দাম পাওয়া গেছে")
 
 
           SOURCES = [
