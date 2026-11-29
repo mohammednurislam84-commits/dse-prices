@@ -1,1 +1,234 @@
+name: Update prices
 
+on:
+  schedule:
+    # বাংলাদেশের বাজার রবি-বৃহস্পতি, বন্ধ হয় বিকেল ২:৩০ (০৮:৩০ UTC)। চলে বিকেল ৩:৩০ BDT-তে।
+    - cron: '30 9 * * 0-4'
+  workflow_dispatch: {}   # হাতে চালানোর বোতাম (Actions ট্যাব > Run workflow)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-prices
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and browser
+        run: |
+          pip install requests==2.32.3 playwright==1.47.0
+          python -m playwright install --with-deps chromium
+
+      - name: Write fetch script
+        run: |
+          cat > fetch_prices.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """
+          DSE-র সর্বশেষ দাম এনে prices.csv ফাইলে লেখে।
+          উৎস (ক্রমানুযায়ী, প্রথম যেটি ৫০টির বেশি দাম দেয় সেটিই ব্যবহার হয়):
+            1. DSE সাইট সরাসরি (requests)
+            2. DSE সাইট আসল ব্রাউজার (Playwright) দিয়ে
+            3. AmarStock আসল ব্রাউজার (Playwright) দিয়ে (পাতার টেবিল JavaScript-এ লোড হয়)
+          কোনো উৎস কাজ না করলে স্ক্রিপ্ট ব্যর্থ হয় (exit 1) এবং পুরনো prices.csv অক্ষত থাকে।
+          """
+          import csv
+          import re
+          import sys
+          import datetime as dt
+          from html.parser import HTMLParser
+
+          MIN_ROWS = 50
+          OUT = "prices.csv"
+          UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+          HEADERS = {"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                     "Accept-Language": "en-US,en;q=0.9"}
+          DSE_URLS = ["https://www.dsebd.org/latest_share_price_scroll_l.php",
+                      "https://dsebd.org/latest_share_price_scroll_l.php"]
+          AMAR_URL = "https://www.amarstock.com/latest-share-price"
+
+
+          class TableParser(HTMLParser):
+              """HTML থেকে সব <tr> সারির ঘরের লেখা বের করে (শুধু স্ট্যান্ডার্ড লাইব্রেরি)।"""
+
+              def __init__(self):
+                  super().__init__()
+                  self.rows, self._row, self._cell = [], None, None
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "tr":
+                      self._row = []
+                  elif tag in ("td", "th") and self._row is not None:
+                      self._cell = []
+
+              def handle_data(self, data):
+                  if self._cell is not None:
+                      self._cell.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag in ("td", "th") and self._cell is not None and self._row is not None:
+                      text = "".join(self._cell).replace("\xa0", " ")
+                      self._row.append(re.sub(r"\s+", " ", text).strip())
+                      self._cell = None
+                  elif tag == "tr" and self._row is not None:
+                      if self._row:
+                          self.rows.append(self._row)
+                      self._row = None
+
+
+          def to_num(s):
+              try:
+                  return float(str(s).replace(",", ""))
+              except ValueError:
+                  return float("nan")
+
+
+          def parse_prices(html):
+              """হেডার (Trading code, LTP, Close/CloseP, YCP) দেখে কলাম চিনে {কোড: (দাম, ধরন)} ফেরত দেয়।"""
+              p = TableParser()
+              p.feed(html)
+              i_code, i_ltp, i_close, i_ycp = 1, 2, 5, 6
+              header_seen = False
+              out = {}
+              for cells in p.rows:
+                  up = [re.sub(r"[^A-Z]", "", c.upper()) for c in cells]
+                  if "TRADINGCODE" in up:
+                      i_code = up.index("TRADINGCODE")
+                      i_ltp = up.index("LTP") if "LTP" in up else -1
+                      i_close = up.index("CLOSEP") if "CLOSEP" in up else (up.index("CLOSE") if "CLOSE" in up else -1)
+                      i_ycp = up.index("YCP") if "YCP" in up else -1
+                      header_seen = True
+                      continue
+                  if not header_seen and len(cells) < 9:
+                      continue
+                  if i_ltp < 0 or len(cells) <= max(i_code, i_ltp):
+                      continue
+                  code = cells[i_code].strip().upper()
+                  if not re.fullmatch(r"[A-Z0-9][A-Z0-9._&-]*", code):
+                      continue
+
+                  def at(i):
+                      return to_num(cells[i]) if 0 <= i < len(cells) else float("nan")
+
+                  ltp, close, ycp = at(i_ltp), at(i_close), at(i_ycp)
+                  if ltp > 0:
+                      out[code] = (ltp, "LTP")
+                  elif close > 0:
+                      out[code] = (close, "Close")
+                  elif ycp > 0:
+                      out[code] = (ycp, "YCP")
+              return out
+
+
+          def fetch_requests(urls):
+              import requests
+              errors = []
+              for url in urls:
+                  try:
+                      r = requests.get(url, headers=HEADERS, timeout=30)
+                      if r.status_code != 200:
+                          errors.append(f"{url}: HTTP {r.status_code}")
+                          continue
+                      prices = parse_prices(r.text)
+                      if len(prices) >= MIN_ROWS:
+                          return prices
+                      errors.append(f"{url}: মাত্র {len(prices)}টি দাম পার্স হয়েছে")
+                  except Exception as e:  # noqa: BLE001
+                      errors.append(f"{url}: {e}")
+              raise RuntimeError(" | ".join(errors))
+
+
+          def render_html(url):
+              """আসল ব্রাউজারে পাতা খুলে JavaScript চলার পর HTML ফেরত দেয়।"""
+              from playwright.sync_api import sync_playwright
+              with sync_playwright() as p:
+                  browser = p.chromium.launch()
+                  ctx = browser.new_context(user_agent=UA, locale="en-US")
+                  page = ctx.new_page()
+                  resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                  status = resp.status if resp else None
+                  try:
+                      page.wait_for_function(f"document.querySelectorAll('tr').length > {MIN_ROWS}", timeout=60000)
+                  except Exception:  # noqa: BLE001  (টেবিল না এলেও যা আছে তা পড়ে দেখব)
+                      pass
+                  html = page.content()
+                  browser.close()
+              return status, html
+
+
+          def fetch_browser(url):
+              status, html = render_html(url)
+              if status is not None and status != 200:
+                  raise RuntimeError(f"{url}: HTTP {status}")
+              prices = parse_prices(html)
+              if len(prices) < MIN_ROWS:
+                  raise RuntimeError(f"{url}: ব্রাউজারেও মাত্র {len(prices)}টি দাম পাওয়া গেছে")
+              return prices
+
+
+          SOURCES = [
+              ("DSE", lambda: fetch_requests(DSE_URLS)),
+              ("DSE-browser", lambda: fetch_browser(DSE_URLS[0])),
+              ("AmarStock-browser", lambda: fetch_browser(AMAR_URL)),
+          ]
+
+
+          def write_csv(prices, source):
+              now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              with open(OUT, "w", newline="", encoding="utf-8") as f:
+                  w = csv.writer(f)
+                  w.writerow(["code", "price", "kind", "source", "updated"])
+                  for code in sorted(prices):
+                      price, kind = prices[code]
+                      w.writerow([code, f"{price:.2f}", kind, source, now])
+
+
+          def main():
+              if len(sys.argv) == 3 and sys.argv[1] == "--from-html":  # স্থানীয় পরীক্ষার জন্য
+                  prices = parse_prices(open(sys.argv[2], encoding="utf-8").read())
+                  write_csv(prices, "test")
+                  print(f"test: {len(prices)}টি দাম লেখা হয়েছে")
+                  return 0
+              errors = []
+              for name, fn in SOURCES:
+                  try:
+                      prices = fn()
+                      write_csv(prices, name)
+                      print(f"সফল: {name} থেকে {len(prices)}টি দাম লেখা হয়েছে")
+                      return 0
+                  except Exception as e:  # noqa: BLE001
+                      msg = f"{name}: {e}"
+                      print("ব্যর্থ ->", msg)
+                      errors.append(msg)
+              print("কোনো উৎস থেকেই দাম আনা যায়নি:\n" + "\n".join(errors), file=sys.stderr)
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+
+      - name: Fetch prices
+        run: python fetch_prices.py
+
+      - name: Commit prices.csv
+        run: |
+          git config user.name "price-bot"
+          git config user.email "price-bot@users.noreply.github.com"
+          git add prices.csv
+          if git diff --cached --quiet; then
+            echo "কোনো পরিবর্তন নেই"
+          else
+            git commit -m "Update prices $(date -u +%F)"
+            git push
+          fi
